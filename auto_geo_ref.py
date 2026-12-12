@@ -122,7 +122,7 @@ class AutoGeoRef:
         gray1 = cv2.cvtColor(RefRaster, cv2.COLOR_BGR2GRAY)
         gray2 = cv2.cvtColor(Raster, cv2.COLOR_BGR2GRAY)
         # Create SIFT detector
-        sift = cv2.SIFT_create()
+        sift = cv2.SIFT_create(nfeatures=600)
         # Find keypoints and descriptors with SIFT
         kp1, des1 = sift.detectAndCompute(gray1, None)
         kp2, des2 = sift.detectAndCompute(gray2, None)
@@ -143,7 +143,7 @@ class AutoGeoRef:
         gray1 = cv2.cvtColor(RefRaster, cv2.COLOR_BGR2GRAY)
         gray2 = cv2.cvtColor(Raster, cv2.COLOR_BGR2GRAY)
         # Create ORB detector
-        orb = cv2.ORB_create()
+        orb = cv2.ORB_create(nfeatures=600)
         # Find keypoints and descriptors with ORB
         kp1, des1 = orb.detectAndCompute(gray1, None)
         kp2, des2 = orb.detectAndCompute(gray2, None)
@@ -240,7 +240,7 @@ class AutoGeoRef:
         self.save_georeferenced(NewGeoTransform,out_path,Raster_dataset,Reference_Raster_dataset)
         result_layer = QgsRasterLayer(
             out_path,
-            "Wynik",
+            "Result",
             "gdal"
         )
 
