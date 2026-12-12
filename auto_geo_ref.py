@@ -232,7 +232,7 @@ class AutoGeoRef:
         if descType == 'ORB (Fast)':
             Ref_points, Raster_points = self.get_points_using_ORB(ref_rgb, raster_rgb)
         if descType == 'SIFT (Precise)':
-            Ref_points, Raster_points = self.get_points_using_ORB(ref_rgb, raster_rgb)
+            Ref_points, Raster_points = self.get_points_using_SIFT(ref_rgb, raster_rgb)
         self.dlg.LogLabel.setText("[3/5] points mached")
         Matrix, _ = self.get_transformation(Raster_points,Ref_points)
         NewGeoTransform = self.calculate_new_Matrix(geo_transform,Matrix)
