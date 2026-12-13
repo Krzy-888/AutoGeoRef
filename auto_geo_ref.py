@@ -22,7 +22,7 @@
  ***************************************************************************/
 """
 from qgis.PyQt.QtCore import QLocale, QTranslator, QCoreApplication
-from qgis.core import QgsSettings, QgsProject, QgsRasterLayer
+from qgis.core import QgsSettings, QgsProject, QgsRasterLayer, Qgis
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction
 # Import the code for the dialog
@@ -32,7 +32,7 @@ from .auto_geo_ref_dialog import AutoGeoRefDialog
 import os.path
 import cv2
 import tempfile
-# Test version
+
 # processing
 class AutoGeoRef:
     """QGIS Plugin Implementation."""
@@ -117,42 +117,111 @@ class AutoGeoRef:
                 self.tr(u'&Auto Geo Ref'),
                 action)
             self.iface.removeToolBarIcon(action)
+
+    def downsample_image(self, IMG, scale):
+        height, width = IMG.shape[:2]
+
+        new_width = max(1, width // scale)
+        new_height = max(1, height // scale)
+
+        resized_IMG = cv2.resize(
+            IMG,
+            (new_width, new_height),
+            interpolation=cv2.INTER_NEAREST
+        )
+
+        return resized_IMG
+    
+    def rescale_points(self, points, scale):
+        # OpenCV KeyPoints
+        if len(points) > 0 and isinstance(points[0], cv2.KeyPoint):
+
+            scaled_points = []
+
+            for point in points:
+                scaled_points.append(
+                    cv2.KeyPoint(
+                        x=point.pt[0] * scale,
+                        y=point.pt[1] * scale,
+                        size=point.size * scale,
+                        angle=point.angle,
+                        response=point.response,
+                        octave=point.octave,
+                        class_id=point.class_id
+                    )
+                )
+
+            return scaled_points
+
+        # NumPy coordinates: (N, 2)
+        points = np.asarray(points, dtype=np.float32)
+
+        return points * scale
+
+    def check_parameters(self,IMG):
+        IMG = np.asarray(IMG)
+        if IMG.ndim == 2:
+            image_type = "PAN"
+        elif IMG.ndim == 3:
+            bands = IMG.shape[0]
+            if bands == 1:
+                image_type = "PAN"
+                IMG = IMG[0]
+            elif bands == 3:
+                image_type = "RGB"
+            elif bands > 3:
+                image_type = "MSI"
+            else:
+                self.iface.messageBar().pushMessage(f"Unsupported number of bands: {bands}",
+                level=Qgis.Warning)
+        else:
+            self.iface.messageBar().pushMessage(f"Unsupported image dimensions: {IMG.shape}",
+            level=Qgis.Warning)
+        IMG = IMG.astype(np.float32)
+        IMG = np.nan_to_num(
+            IMG,
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0
+        )
+        p2, p98 = np.percentile(IMG, (2, 98))
+        if p98 > p2:
+            IMG = np.clip(IMG, p2, p98)
+            IMG = ((IMG - p2) / (p98 - p2) * 255).astype(np.uint8)
+        else:
+            IMG = np.zeros(IMG.shape, dtype=np.uint8)
+        if image_type == "PAN":
+            corrected_IMG = IMG
+        elif image_type == "RGB":
+            IMG = np.transpose(IMG, (1, 2, 0))
+            corrected_IMG = cv2.cvtColor(
+                IMG, cv2.COLOR_RGB2GRAY
+            )
+        elif image_type == "MSI":
+            corrected_IMG = np.mean(
+                IMG, axis=0
+            ).astype(np.uint8)
+        return corrected_IMG
+
     def get_points_using_SIFT(self, RefRaster, Raster):
-        # Convert images to grayscale
-        gray1 = cv2.cvtColor(RefRaster, cv2.COLOR_BGR2GRAY)
-        gray2 = cv2.cvtColor(Raster, cv2.COLOR_BGR2GRAY)
-        # Create SIFT detector
         sift = cv2.SIFT_create(nfeatures=600)
-        # Find keypoints and descriptors with SIFT
-        kp1, des1 = sift.detectAndCompute(gray1, None)
-        kp2, des2 = sift.detectAndCompute(gray2, None)
+        kp1, des1 = sift.detectAndCompute(RefRaster, None)
+        kp2, des2 = sift.detectAndCompute(Raster, None)
         self.dlg.LogLabel.setText("[2/5] points generated")
-        # Create BFMatcher object
         bf = cv2.BFMatcher(cv2.NORM_L2, crossCheck=True)
-        # Match descriptors
         matches = bf.match(des1, des2)
-        # Sort them in the order of their distance
         matches = sorted(matches, key=lambda x: x.distance)
-        # Extract location of good matches
         Ref_points = np.float32([kp1[m.queryIdx].pt for m in matches])
         Raster_points = np.float32([kp2[m.trainIdx].pt for m in matches])
-
         return Ref_points, Raster_points
+    
     def get_points_using_ORB(self, RefRaster, Raster):
-        # Convert images to grayscale
-        gray1 = cv2.cvtColor(RefRaster, cv2.COLOR_BGR2GRAY)
-        gray2 = cv2.cvtColor(Raster, cv2.COLOR_BGR2GRAY)
-        # Create ORB detector
         orb = cv2.ORB_create(nfeatures=600)
-        # Find keypoints and descriptors with ORB
-        kp1, des1 = orb.detectAndCompute(gray1, None)
-        kp2, des2 = orb.detectAndCompute(gray2, None)
+        kp1, des1 = orb.detectAndCompute(RefRaster, None)
+        kp2, des2 = orb.detectAndCompute(Raster, None)
         self.dlg.LogLabel.setText("[2/5] points generated")
-        # Create BFMatcher object
         bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
-        # Match descriptors
         matches = bf.match(des1, des2)
-        # Sort them in the order of their distance
         matches = sorted(matches, key=lambda x: x.distance)
         Ref_points = np.float32([kp1[m.queryIdx].pt for m in matches])
         Raster_points = np.float32([kp2[m.trainIdx].pt for m in matches])
@@ -196,57 +265,69 @@ class AutoGeoRef:
                 )
     def save_georeferenced(self,NewGeoTransform,output_path,source_ds,reference_ds):
         driver = gdal.GetDriverByName("GTiff")
-
         output_ds = driver.CreateCopy(
             output_path,
             source_ds,
             strict=0
         )
-
         output_ds.SetGeoTransform(NewGeoTransform)
 
         output_ds.SetProjection(
             reference_ds.GetProjection()
         )
-
         output_ds.FlushCache()
-
         output_ds = None
         
     def run_button_clicked(self):
         Reference_Raster_layer = self.dlg.Reference_Raster_ComboBox.currentLayer()
         Raster_layer = self.dlg.Raster_ComboBox.currentLayer()
         descType = self.dlg.DescComboBox.currentText()
+        scaleIMG = self.dlg.ScaleComboBox.currentText()
         out_path = self.dlg.mQgsFileWidget.filePath()
-        # Reference_Raster_crs = Reference_Raster_layer.crs()
         Reference_Raster_dataset = gdal.Open(Reference_Raster_layer.source())
         Raster_dataset = gdal.Open(Raster_layer.source())
         Reference_Raster_array = Reference_Raster_dataset.ReadAsArray()
         Raster_array = Raster_dataset.ReadAsArray()
         geo_transform = Reference_Raster_dataset.GetGeoTransform()
-        ref_rgb = np.transpose(Reference_Raster_array[:3], (1, 2, 0))
-        ref_rgb = ref_rgb.astype(np.uint8)
-        raster_rgb = np.transpose(Raster_array[:3], (1, 2, 0))
-        raster_rgb = raster_rgb.astype(np.uint8)
+        refIMG = self.check_parameters(Reference_Raster_array)
+        rasterIMG = self.check_parameters(Raster_array)
         self.dlg.LogLabel.setText("[1/5] data retrieved")
+        if scaleIMG == '1/2':
+            scale = 2
+        if scaleIMG == '1/4':
+            scale = 4
+        if scaleIMG != '1':       
+            refIMG = self.downsample_image(refIMG,scale)
+            rasterIMG = self.downsample_image(rasterIMG,scale)
         if descType == 'ORB (Fast)':
-            Ref_points, Raster_points = self.get_points_using_ORB(ref_rgb, raster_rgb)
+            Ref_points, Raster_points = self.get_points_using_ORB(refIMG, rasterIMG)
         if descType == 'SIFT (Precise)':
-            Ref_points, Raster_points = self.get_points_using_ORB(ref_rgb, raster_rgb)
-        self.dlg.LogLabel.setText("[3/5] points mached")
-        Matrix, _ = self.get_transformation(Raster_points,Ref_points)
-        NewGeoTransform = self.calculate_new_Matrix(geo_transform,Matrix)
-        self.dlg.LogLabel.setText("[4/5] new geolocation calculated")
-        self.save_georeferenced(NewGeoTransform,out_path,Raster_dataset,Reference_Raster_dataset)
-        result_layer = QgsRasterLayer(
-            out_path,
-            "Result",
-            "gdal"
-        )
+            Ref_points, Raster_points = self.get_points_using_SIFT(refIMG, rasterIMG)
+        if (Ref_points.shape[0] >= 4 and
+            Raster_points.shape[0] >= 4 and
+            Ref_points.shape[0] == Raster_points.shape[0]):
+            self.dlg.LogLabel.setText("[3/5] points mached")
+            if scaleIMG != '1':  
+                Ref_points = self.rescale_points(Ref_points,scale)
+                Raster_points = self.rescale_points(Raster_points,scale)
+            Matrix, _ = self.get_transformation(Raster_points,Ref_points)
+            NewGeoTransform = self.calculate_new_Matrix(geo_transform,Matrix)
+            self.dlg.LogLabel.setText("[4/5] new geolocation calculated")
+            self.save_georeferenced(NewGeoTransform,out_path,Raster_dataset,Reference_Raster_dataset)
+            result_layer = QgsRasterLayer(
+                out_path,
+                "Result",
+                "gdal"
+            )
 
-        self.dlg.LogLabel.setText("[5/5] new raster layer created")
-        if result_layer.isValid():
-            QgsProject.instance().addMapLayer(result_layer)
+            self.dlg.LogLabel.setText("[5/5] new raster layer created")
+            if result_layer.isValid():
+                QgsProject.instance().addMapLayer(result_layer)
+                self.iface.messageBar().pushMessage(f"Georeference added to image",
+                level=Qgis.Success)
+        else:
+            self.iface.messageBar().pushMessage(f"Not enough keypoints",
+            level=Qgis.Warning)
 
 
     def run(self):
